@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true
+overrides:
+  # Low advisory GHSA-3924-r96c-gp9w, reached through @sentry/node; drop once Sentry depends on a fixed minimatch.
+  "minimatch@>=11.0.6 <=11.0.9": ">=11.0.10"
