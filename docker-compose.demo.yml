@@ -1,0 +1,24 @@
+# Adds a stand-in for Slack's Web API, for CI and the demo: COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml
+services:
+  fake-slack:
+    image: node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+    command: ["node", "/srv/fake-slack.mjs"]
+    volumes: ["./scripts/fake-slack.mjs:/srv/fake-slack.mjs:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: node
+    ports: ["${FAKE_SLACK_PORT:-4000}:4000"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/messages"]
+      interval: 5s
+  api:
+    environment:
+      SLACK_API_URL: http://fake-slack:4000/api
+    depends_on:
+      fake-slack: { condition: service_healthy }
+  worker:
+    environment:
+      SLACK_API_URL: http://fake-slack:4000/api
+    depends_on:
+      fake-slack: { condition: service_healthy }

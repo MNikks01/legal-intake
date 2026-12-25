@@ -1,0 +1,6 @@
+# Both are in Alpine's busybox. Alpine lists fixes but had not published the packages for 3.24 on 19 Dec 2026.
+# The entries expire so they get looked at again.
+# FTP resume in wget: nothing here uses FTP, wget only calls the container's own health endpoint.
+CVE-2026-124747 exp:2027-01-18
+# Heap overflow in the shell's word splitting: the shell only runs the fixed health-check command, never user input.
+CVE-2026-38754 exp:2027-01-18

@@ -1,0 +1,58 @@
+x-app: &app
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 20s
+  depends_on:
+    postgres: { condition: service_healthy }
+  environment: &env
+    DATABASE_URL: postgres://legal:${POSTGRES_PASSWORD}@postgres:5432/legal
+    SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:?set SLACK_SIGNING_SECRET in .env}
+    TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?set TOKEN_ENCRYPTION_KEY in .env}
+    SLACK_API_URL: ${SLACK_API_URL:-https://slack.com/api}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    MODEL: ${MODEL:-claude-opus-5-5}
+    RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
+    POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-1000}
+    WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+    CORS_ORIGINS: ${CORS_ORIGINS:-}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    APP_ENV: ${APP_ENV:-development}
+    GIT_SHA: ${GIT_SHA:-}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: legal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: legal
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U legal"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports: ["${API_PORT:-3000}:3000"]
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9091/healthz"]
+      interval: 30s
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    volumes: ["./ops/prometheus:/etc/prometheus:ro"]
+    ports: ["9090:9090"]
+    depends_on: [api, worker]
+
+volumes:
+  pgdata:

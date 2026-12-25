@@ -1,0 +1,61 @@
+groups:
+  - name: api
+    rules:
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "API scrape target is down" }
+      - alert: HighErrorRate
+        expr: job:http_requests:error_ratio_5m{job="api"} > 0.02
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "More than 2% of API requests return 5xx" }
+      - alert: HighP99Latency
+        expr: route:http_request_duration_seconds:p99_5m > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "p99 latency above 1 s on {{ $labels.route }}" }
+      - alert: DependencyDown
+        expr: min by (dependency) (dependency_up) == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.dependency }} has been failing for 30 minutes" }
+      - alert: ApiNotReady
+        expr: max_over_time(dependency_up{job="api",dependency="postgres"}[5m]) == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "API readiness is failing: Postgres unreachable" }
+  - name: worker
+    rules:
+      - alert: WorkerDown
+        expr: up{job="worker"} == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "Worker is down" }
+      - alert: WorkerStalled
+        expr: time() - worker_last_loop_timestamp_seconds{job="worker"} > 120
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "Worker has not polled for over two minutes: no request is routed and no reminder is sent" }
+      - alert: QueueBacklog
+        expr: job_queue_backlog{job="worker",queue!="overdue"} > 200
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          { summary: "Over 200 {{ $labels.queue }} jobs have been waiting for 15 minutes; add workers or raise WORKER_CONCURRENCY" }
+      - alert: SlackFailing
+        expr: sum(increase(slack_messages_total{status="failed"}[1h])) > 3
+        for: 10m
+        labels: { severity: critical }
+        annotations: { summary: "Slack messages are failing: requesters and lawyers are not hearing back" }
+      - alert: DeadlinesMissed
+        expr: job_queue_backlog{job="worker",queue="overdue"} > 10
+        for: 1h
+        labels: { severity: warning }
+        annotations: { summary: "More than 10 legal requests are past their deadline" }
+      - alert: LlmFailing
+        expr: sum(rate(llm_calls_total{status!="ok"}[10m])) / clamp_min(sum(rate(llm_calls_total[10m])), 1e-9) > 0.2
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Over 20% of Claude calls are failing; requests are classified by keyword rules instead" }
