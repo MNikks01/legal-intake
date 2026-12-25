@@ -101,8 +101,10 @@ export function parseCounterparty(text: string): string | null {
 export function extractByRules(text: string, today: Date): Facts {
   const type = KINDS.find(([, re]) => re.test(text))?.[0] ?? "other";
   const value = parseValue(text);
+  // The summary comes from the original message, not from replies added below it.
+  const original = text.split(/\n\s*\n/)[0] ?? "";
   const first =
-    text
+    original
       .replace(/\s+/g, " ")
       .trim()
       .split(/(?<=[.!?])\s/)[0] ?? "";

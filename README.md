@@ -1,114 +1,140 @@
-# Error Triage Bot
+# Legal Intake
 
-Takes Sentry error events, groups duplicates, ranks the groups by how many users they hit, adds an LLM fix hint to each new group, and posts a daily Slack digest of the top ones.
+A legal front door in Slack for an in-house team. People mention the bot, send it a DM or fill in the `/legal` form. Legal Intake works out what kind of request it is and pulls out the facts: Claude does this when a key is set, keyword rules when not. It asks in the thread for anything a lawyer needs before starting, then routes the request by rules to the right lawyer with a deadline. Before the deadline it reminds them, and if the deadline passes it escalates to the general counsel.
+
+![legal-intake demo](docs/demo.gif)
 
 ## Features
 
-- **Sentry webhook** at `POST /webhooks/sentry` for the `error` and `event_alert` resources of a Sentry internal integration. Each request's `sentry-hook-signature` is checked as an HMAC of the raw body.
-- **Clustering** in three steps:
-  1. **Fingerprint:** a hash of error type, masked message and top three in-app frames. Hashed bundle names, URLs, numbers, IDs, emails and IPs are normalised out first.
-  2. **Embedding merge:** if the fingerprint is new, the event joins the nearest issue of the same type, by pgvector cosine distance, within `CLUSTER_DISTANCE` (default 0.2). This catches the same bug with a different property name or minified function.
-  3. **New issue:** if neither step matches, the event starts a new issue.
-- **Impact ranking:** issues are ranked by distinct users affected in the window, then by event count. A redelivered event is counted once.
-- **Fix hints:** a worker asks Claude for a short cause and fix for each new issue. It retries a failed request up to 3 times and records refusals. Hints are on when `ANTHROPIC_API_KEY` is set.
-- **Slack digest:** the top N issues, with users, events, the top frame, the hint and a Sentry link, posted every `DIGEST_INTERVAL_HOURS` or on demand.
+- **Intake from Slack:**
+  - **Messages:** a mention in any channel, or a top-level DM to the bot, becomes a request. The bot answers in that message's thread.
+  - **The `/legal` form:** it has fields for the kind of request, a description, the other party, the deal value, a needed-by date and urgency. Slack shows field errors when a kind needs something that is missing; contract reviews, for example, need the other party and the value.
+- **Classification:** seven kinds of request: NDA, contract review, privacy, employment, dispute, regulatory and other. For each one it records:
+  - a one-line summary
+  - the other party
+  - the value and currency
+  - the needed-by date ("by Friday", "31 Dec")
+  - whether it is urgent
 
-| Endpoint                                                   | Auth             | Purpose                                                                       |
-| ---------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------- |
-| `POST /webhooks/sentry`                                    | Sentry signature | Ingest an event                                                               |
-| `GET /v1/issues?windowHours=24&limit=20&offset=0&project=` | Bearer key       | Ranked issues, paginated                                                      |
-| `GET /v1/issues/:id`                                       | Bearer key       | One issue with its hint                                                       |
-| `POST /v1/digest`                                          | Bearer key       | Send the Slack digest now                                                     |
-| `GET /healthz`, `/readyz`, `/metrics`                      | no               | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
+  Claude does this with schema-checked output. Without a key, or when Claude keeps failing, keyword rules and patterns do it.
+
+- **Asking for what is missing:** a contract review with no value gets one question in its thread. The requester's reply is added to the request, which is then classified again. After two replies the request is routed with what it has, so nobody waits on the bot.
+- **Routing:**
+  - Each rule maps a kind, and optionally a minimum deal value, to a lawyer and a priority. The highest value threshold the request meets wins, and anything unmatched goes to the default assignee.
+  - The deadline is the SLA for the priority (urgent 4 h, high 24 h, normal 72 h by default), or the requester's own date if that is sooner.
+  - The requester is told who has the request and when it is due. The lawyer gets a DM with **Accept** and **Mark done** buttons.
+- **Deadlines:** one reminder to the lawyer once three quarters of the time has passed. If the deadline passes, one escalation goes to the general counsel and to the lawyer.
+
+| Method    | Path                              | What it does                                                                                           |
+| --------- | --------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| POST      | `/slack/events`                   | Slack Events API: `app_mention`, `message.im`, `message.channels` (thread replies)                     |
+| POST      | `/slack/commands`                 | The `/legal` slash command: opens the form                                                             |
+| POST      | `/slack/interactions`             | Form submissions and the Accept / Mark done buttons                                                    |
+| GET, PUT  | `/v1/workspace`                   | Connect a Slack workspace: team id, bot token, default assignee, escalation user, SLAs                 |
+| GET, POST | `/v1/rules`                       | Routing rules (POST accepts `Idempotency-Key`)                                                         |
+| DELETE    | `/v1/rules/:id`                   | Remove a rule                                                                                          |
+| GET       | `/v1/requests`                    | Requests by `status` and `type`, newest first, with a `before` cursor                                  |
+| GET       | `/v1/requests/:id`                | One request                                                                                            |
+| GET       | `/v1/summary`                     | Requests per status, how many are overdue, and the last 30 days: routed, missed, median time to accept |
+| GET       | `/healthz`, `/readyz`, `/metrics` | Liveness, readiness, Prometheus                                                                        |
+
+Every `/slack` call must carry Slack's signature. Every `/v1` route needs `Authorization: Bearer <key>`, and each key sees only its own workspace, rules and requests.
+
+**Frontend:** none. The product lives in Slack, where the requests already arrive. The legal team sets it up through the API.
 
 ## Run
 
 ```bash
-cp .env.example .env          # set POSTGRES_PASSWORD, SENTRY_CLIENT_SECRET, USER_HASH_SALT; optionally SLACK_WEBHOOK_URL, ANTHROPIC_API_KEY
-docker compose up -d --build  # postgres (pgvector), api on :3000, worker
-docker compose exec api node dist/keys.js my-team   # prints an API key once
-curl -H "authorization: Bearer etb_..." localhost:3000/v1/issues
+cp .env.example .env    # set POSTGRES_PASSWORD, SLACK_SIGNING_SECRET and TOKEN_ENCRYPTION_KEY (openssl rand -base64 32)
+docker compose up -d --build --wait    # postgres, api on :3000, worker
+KEY=$(docker compose exec -T api node dist/keys.js legal)    # printed once
+curl -X PUT localhost:3000/v1/workspace -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"teamId":"T…","botToken":"xoxb-…","defaultAssignee":"U…","escalationUser":"U…"}'
 ```
 
-In Sentry, create an internal integration (Settings > Developer Settings) with the webhook URL `https://<host>/webhooks/sentry` and either the Errors webhook enabled or an alert rule action that sends to the integration. Put the integration's client secret in `SENTRY_CLIENT_SECRET`.
+**Setting up the Slack app:**
+
+- **Events:** Request URL `https://<host>/slack/events`, with the bot events `app_mention`, `message.im` and `message.channels`.
+- **Slash command:** `/legal`, pointing at `/slack/commands`.
+- **Interactivity:** `/slack/interactions`.
+- **Bot scopes:** `app_mentions:read`, `channels:history`, `im:history`, `chat:write` and `commands`.
+
+Set `ANTHROPIC_API_KEY` in `.env` for Claude. To try it without Slack, add `docker-compose.demo.yml`. It runs a stand-in for Slack's Web API that prints every message:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml docker compose up -d --build --wait
+scripts/smoke.sh http://localhost:3000 "$(docker compose exec -T api node dist/keys.js smoke)" "$(grep SLACK_SIGNING_SECRET .env | cut -d= -f2)"
+```
 
 Development needs Node 24, pnpm 12 and Docker:
 
 ```bash
 pnpm install && pnpm lint && pnpm typecheck && pnpm build
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres pnpm test   # needs pgvector; integration tests skip without it
-k6 run -e API_KEY=etb_... -e SENTRY_CLIENT_SECRET=... load/k6.js           # raise RATE_LIMIT_PER_MINUTE and WEBHOOK_RATE_LIMIT_PER_MINUTE for one load-test IP
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres pnpm test   # integration tests skip without it
 ```
 
 ## Tech
 
-TypeScript (ESM, strict), Express 5 with helmet, express-rate-limit and pino-http, Postgres 17 with pgvector (HNSW index), the Anthropic TypeScript SDK, zod, prom-client, Vitest + supertest, k6. The API and the worker share one image. The worker takes hint jobs from Postgres with `FOR UPDATE SKIP LOCKED` and guards the digest with an advisory lock, so replicas are safe.
-
 ```
-src/modules/ingest/   webhook route → ingest service; Sentry signature check, masking, fingerprinting, local embedder
-src/modules/issues/   ranking routes and the pgvector repository (ingest, ranking)
-src/modules/hints/    HintProvider (Claude), Postgres hint queue and the hint job
-src/modules/digest/   digest service, Slack blocks and delivery, digest history
-src/modules/auth/     hashed API keys
-src/modules/health/   /healthz, /readyz, /metrics
-src/lib/              Express setup, pool, migrations, lifecycle, metrics, error tracking
-src/app.ts, worker.ts composition roots; runtime.ts shared wiring; config.ts is the only reader of process.env
-ops/prometheus/       scrape config (API + worker), p95/p99 recording rules, alerts
-scripts/              smoke.sh, backup.sh, restore.sh, backup-restore-test.sh
+src/modules/slack/       signature.ts, schemas.ts (events, commands, interactions), routes.ts, client.ts (Web API), blocks.ts (messages, form), deliver.ts
+src/modules/requests/    domain.ts (kinds, extraction, routing, deadlines), claude.ts, service.ts (triage, deadline sweep), repository.ts, routes.ts
+src/modules/rules/, workspace/, auth/, health/
+src/lib/                 http, pool, migrate, lifecycle, metrics, idempotency, crypto (token encryption)
+src/worker.ts            sends Slack messages, classifies and routes, checks deadlines
+ops/prometheus/  scrape config, p95/p99 recording rules, alerts
+scripts/         smoke.sh, fake-slack.mjs, backup.sh, restore.sh, backup-restore-test.sh
 ```
 
-**Type safety:** TypeScript strict with `noUncheckedIndexedAccess`. ESLint runs with typescript-eslint's type-checked rules, including no floating promises. Every SQL query has a typed row shape, and zod validates env, webhooks and API inputs.
+**Type safety:** TypeScript is strict, with `noUncheckedIndexedAccess` and typescript-eslint's type-checked rules. Every SQL query has a typed row. zod validates env, every Slack payload, request bodies, Claude's answers and Slack's replies.
 
 **Operations:**
 
-- **Database pool:** bounded with connect, idle and per-statement timeouts.
-- **API shutdown:** SIGTERM first fails readiness and drains in-flight requests, then closes keep-alive sockets and the pool, under a hard deadline (30 s by default).
-- **Worker shutdown:** the worker finishes the hint call it is running before it exits. A hint job left unfinished is reclaimed after 10 minutes.
-- **Crashes and timeouts:** unhandled errors take the same shutdown path and exit 1. HTTP servers have request, header and keep-alive timeouts, and Claude calls time out after 60 s.
-- **Image and code scanning:** CI scans every image with Trivy and fails on fixable HIGH or CRITICAL CVEs. CodeQL runs on pushes, pull requests and weekly. Runtime images drop npm and corepack, and the Node base image is pinned by digest.
-- **Updates:** Dependabot covers npm packages, Actions and the base image.
+- **Fast answers to Slack:** Slack retries any call that takes more than 3 s, so the API only stores the request and answers. Classification and every Slack message happen in the worker, through Postgres queues claimed with `SKIP LOCKED` and a lease. The one exception is the form: Slack's trigger id expires after 3 s, so the API opens it straight away.
+- **Duplicates:** a retried event, or a mention that also arrives as a channel message, never becomes a second request or a second reply. This rests on a unique key per message and on the ts of the last reply taken. Each Slack message has a unique kind per request, so a reminder or an escalation is queued once, in the same transaction that marks it.
+- **Races:** two workers never classify the same request, and a worker whose lease was taken over writes nothing. Accept and done lock the request's row and change only an open request.
+- **Failures:**
+  - Claude is retried on overload and timeouts: the SDK makes 2 retries, then the worker tries again up to `JOB_MAX_ATTEMPTS` times with backoff. After that, keyword rules classify the request.
+  - Slack messages are retried on 429 (after `Retry-After`), 5xx and timeouts, up to `SEND_MAX_ATTEMPTS`. Slack's own refusals, such as `channel_not_found`, are marked failed at once.
+- **Database pool:** `DB_POOL_MAX` is 10 per process. Keep (API + worker replicas) × 10 below Postgres `max_connections`; the default of 100 allows up to 9 processes.
+- **Shutdown:** SIGTERM fails readiness, drains requests, lets running jobs finish, then closes the pool under `SHUTDOWN_TIMEOUT_MS`. `docker compose stop` exits 0 for every service.
+- **What to watch:** `ops/prometheus/alerts.yml` covers:
+  - the API or worker being down
+  - the 5xx rate and p99 latency
+  - readiness and a stalled worker
+  - a backlog of work
+  - failing Slack messages
+  - more than 10 overdue requests
+  - failing Claude calls
 
-**Reliability:**
+  `docker compose --profile monitoring up` starts Prometheus on :9090. Errors go to Sentry when `SENTRY_DSN` is set.
 
-- **Idempotent ingest:** the Sentry event id is the primary key of `issue_events`, so a redelivered or retried webhook is counted once. A concurrent redelivery resolves to `duplicate`. There's no client-facing create endpoint, so `Idempotency-Key` isn't needed.
-- **Bounded retries:** Claude calls retry twice in the SDK, with a 60 s timeout. A failed hint job is retried at most 3 times, and a stuck one is reclaimed after 10 minutes.
-- **Pagination:** issue lists page with `limit` (max 100) and `offset`.
-- **Database pool:** the API keeps up to 10 connections and the worker up to 5. Keep (API replicas × 10 + workers × 5) below Postgres `max_connections`.
+- **Rollback:** images are tagged with the git SHA, so a rollback redeploys the previous tag. Migrations only add (expand, then contract in a later release), so the previous image still runs.
+- **Backups:** `backup.sh` and `restore.sh` use `pg_dump` and `pg_restore`. `backup-restore-test.sh` restores into a scratch database and compares row counts.
 
-**Monitoring and error tracking:**
+**Security:**
 
-- **Metrics:** per-route latency, `dependency_up` and latency for Postgres, Anthropic and Slack, ingest outcomes, hint and digest counters, and the worker's last tick.
-- **Prometheus:** `ops/prometheus` records p95 and p99 per route. It alerts on the API or worker being down, 5xx rate above 2%, p99 above 1 s, a failing dependency, a stalled worker, and a failed digest. Start it with `docker compose --profile monitoring up` (port 9090). Rules are validated with `promtool` in CI.
-- **Error tracking:** set `SENTRY_DSN` to report this service's own 5xx errors and crashes.
-- **What to watch in production:** `ApiDown`, because Sentry webhooks are lost while the API is down. Also watch `events_ingested_total` by outcome and `dependency_up{dependency="anthropic"}`.
+- **Slack calls:** every call from Slack is checked against the app's signing secret over the raw body, with a constant-time compare, and refused if it is more than 5 minutes old.
+- **Bot tokens:** encrypted at rest with AES-256-GCM (`TOKEN_ENCRYPTION_KEY`) and never returned by the API.
+- **Button presses:** only the request's assignee or the escalation user can act, and only within their own workspace.
+- **Output:** what people write is escaped before it goes back into Slack, so it cannot ping `@channel` or hide a link. To Claude it is data: Claude is told so, and the tags around it are escaped.
+- **API keys:** random, stored as SHA-256 hashes and shown once.
+- **Limits:** rate limits apply per IP, with a separate limit for Slack's own calls. Slack bodies are capped at 64 kB and API bodies at 10 kB. CORS allows only `CORS_ORIGINS` (none by default).
+- **Logs:** credential and signature headers stay out of the logs, and clients never see 5xx details.
+- **Containers:** they run as non-root and read-only, with all capabilities dropped.
 
-**Backups, staging and rollback:**
+**Measured:** API on the host, Postgres in Docker, a MacBook, k6 for 45 s.
 
-- **Backups:** `scripts/backup.sh` and `scripts/restore.sh` wrap `pg_dump` and `pg_restore`, including the pgvector columns. `scripts/backup-restore-test.sh` restores into a scratch database and compares row counts per table. CI runs it.
-- **Staging smoke test:** `scripts/smoke.sh <base-url> <api-key> <sentry-secret>` sends a signed webhook and checks that its redelivery is deduplicated. It also checks that a bad signature is rejected and that the issue appears in the ranking. CI runs it against the Compose stack.
-- **Rollback:** CI tags images with the git SHA, so you can redeploy the previous SHA to roll back. Migrations are additive only, so the previous image keeps working.
-
-Security and privacy:
-
-- **Webhook check:** each webhook is HMAC-verified against the raw bytes with a constant-time comparison.
-- **What is stored:** only type, masked message, frames, URL without its query string, browser, release and environment. Request bodies, headers, cookies, breadcrumbs and user fields are dropped, and users are kept only as a salted SHA-256.
-- **LLM input:** the model sees only the masked report, wrapped as untrusted data.
-- **Slack output:** error text and hints are Slack-escaped, so an error message cannot ping `@channel` or inject links. The Slack URL must be `https://hooks.slack.com/`.
-- **Access control:** API keys are stored hashed. There are per-IP rate limits, with a separate limit for webhooks, and a 1 MB body limit.
-- **Hardening:** helmet headers, and CORS limited to `CORS_ORIGINS` (none by default). Authorization, cookie and signature headers are redacted from logs. One error handler returns safe 4xx messages and hides 5xx details.
-- **Runtime:** containers run non-root on a read-only filesystem.
-- **CI:** runs `pnpm audit`, a circular-dependency check, lint, typecheck, build, tests against pgvector, rule validation, an end-to-end stack check and an SHA-tagged Docker build. The end-to-end check covers the smoke test, backup and restore, and a graceful stop that must exit 0.
-
-**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 9 ms for webhooks and 21 ms for rankings. The 4,791 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
+- **Data:** 50,000 requests and 100,000 sent messages in the database.
+- **Load:** 30 lawyers paged the queue, opened requests and read the summary, while Slack delivered 20 signed mentions a second.
+- **Result:** 88,902 requests at 1,972 req/s, with 0 failures.
+- **p95:** 24 ms for a page of the queue, 24 ms for one request, 33 ms for a mention and 105 ms for the summary.
+- **Query plans:** the queue pages are index-only scans (0.16 ms). Finding the request a thread reply belongs to takes 0.05 ms, and claiming work 0.1 ms. The summary scans the key's requests: 17 ms, plus 21 ms for the 30-day median.
 
 ## Tradeoffs
 
-- **The embedding is lexical, not semantic.** Signed feature hashing runs locally, which means no vendor, no cost and no data leaving the process, and it is good at "same error, different identifier". It will not group errors that mean the same thing in different words. A semantic model can replace it behind `Embedder`, but the vector size is fixed at 256 in the migration.
-- **Grouping only merges.** A wrongly merged issue isn't split later. Tune `CLUSTER_DISTANCE`; there is no manual merge or split yet.
-- **Hint model:** hints use `claude-opus-5-5` at low effort, with server-side refusal fallbacks enabled. Set `HINT_MODEL` for a cheaper model. Only new issues get a hint, once.
-- **The live Claude call was not run here** because no API key was available. It is covered by unit tests against a mocked SDK client.
-- **No Redis/BullMQ.** The Postgres queue is enough at one hint per new issue.
-- **No UI.** Slack is the interface for the MVP.
-- **Single tenant:** one Sentry secret and one Slack channel per deployment, while issues are still separated by Sentry project.
-- **No retention job yet** for `issue_events`.
-- **In-memory rate limits** apply per instance.
+- **Claude was tested against a stand-in only** (there is no API key here). The tests cover the request, escaping, retries and fallback, but not the quality of real classifications. The keyword rules are a floor, not a match for a model.
+- **Slack was tested against a stand-in too.** Signatures, payloads and replies follow Slack's documented formats, but this has not run in a real workspace.
+- **No dashboard:** the queue and the summary are API only. A team that wants a board would build one on `/v1/requests`.
+- **One deadline per request:** time to done, not time to first response. There are no business hours and no holidays.
+- **Not built:** reassignment, comments, attachments, Teams or email intake, and contract review itself. A request that is still missing facts after two replies is routed anyway.
+- **The checklist's suggested Next.js, pgvector and Redis/BullMQ were not used:** a Slack bot needs no frontend, nothing is searched by meaning, and a Postgres queue is enough.

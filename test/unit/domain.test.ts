@@ -74,6 +74,12 @@ describe("extractByRules", () => {
     ["Question about FCA rules for our app", "regulatory"],
     ["Who owns the office plants?", "other"],
   ])("%s", (text, type) => expect(extractByRules(text, today).type).toBe(type));
+  it("sums up the original message, not the replies added to it", () => {
+    expect(extractByRules("Need the MSA for Axis Group by Friday\n\nAbout $1.8M", today)).toMatchObject({
+      summary: "Need the MSA for Axis Group by Friday",
+      value: 1_800_000,
+    });
+  });
   it("puts an NDA before contract review, though an NDA is an agreement", () => {
     expect(extractByRules("Mutual non-disclosure agreement with Acme", today).type).toBe("nda");
   });

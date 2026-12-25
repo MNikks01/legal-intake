@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 
 const messages = [];
 createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/messages") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(messages));
+  if (req.method === "GET" && req.url === "/messages")
+    return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(messages));
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => {
